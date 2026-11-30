@@ -1,2 +1,2 @@
-window.ALL_CRATES = ["osdp"];
-//{"start":21,"fragment_lengths":[6]}
+window.ALL_CRATES = [{"c":"osdp"}];
+//{"start":21,"fragment_lengths":[12]}
