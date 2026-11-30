@@ -45,8 +45,26 @@ pub mod session;
 /// ```
 pub mod handshake {}
 
-pub use frame::{Direction, seal, unseal};
-pub use session::{Challenged, Cryptogrammed, Disconnected, Secure, Session};
+pub use frame::{Direction, UnsealError, UnsealedFrame, seal, unseal};
+pub use session::{
+    Challenged, Cryptogrammed, Disconnected, MacVerifyError, PdChallenged, Secure, Session,
+};
+
+/// Source of cryptographic-quality random bytes for secure-channel handshakes.
+///
+/// Drivers borrow this at the call site instead of owning it, which fits
+/// embedded/RTIC resource ownership: a task can lock a TRNG/DRBG peripheral,
+/// fill the OSDP challenge bytes, then release the resource.
+pub trait SecureRandom {
+    /// Fill `out` with cryptographically secure random bytes.
+    fn fill_secure_random(&mut self, out: &mut [u8]) -> crate::error::Result<()>;
+}
+
+impl<R: SecureRandom + ?Sized> SecureRandom for &mut R {
+    fn fill_secure_random(&mut self, out: &mut [u8]) -> crate::error::Result<()> {
+        (**self).fill_secure_random(out)
+    }
+}
 
 /// Default install key (`SCBK-D`): bytes `0x30..=0x3F`.
 ///
