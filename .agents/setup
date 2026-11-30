@@ -1,0 +1,54 @@
+#!/usr/bin/env bash
+# Prepares an Amp orb for osdp-rs: installs the stable Rust toolchain with the
+# components CI uses (clippy, rustfmt) and prebuilds dependencies so cargo
+# build, test, clippy, and doc start warm.
+set -euo pipefail
+
+cd "$(dirname "${BASH_SOURCE[0]}")/.."
+
+step() {
+  local name="$1"
+  shift
+  echo "==> $name"
+  local start=$SECONDS
+  "$@"
+  echo "    $name took $((SECONDS - start))s"
+}
+
+install_rustup() {
+  if [ -x "$HOME/.cargo/bin/rustup" ]; then
+    echo "    rustup already installed"
+    return
+  fi
+  curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs |
+    sh -s -- -y --no-modify-path --profile minimal --default-toolchain none
+}
+
+install_toolchain() {
+  rustup toolchain install stable --profile minimal --component clippy,rustfmt
+  rustup default stable
+}
+
+persist_path() {
+  local marker="# osdp-rs: Rust toolchain from rustup"
+  if ! grep -Fqx "$marker" "$HOME/.bash_profile" 2>/dev/null; then
+    printf '\n%s\n. "$HOME/.cargo/env"\n' "$marker" >>"$HOME/.bash_profile"
+  fi
+}
+
+prebuild() {
+  # CI runs with RUSTFLAGS="-D warnings"; leave RUSTFLAGS unset here so the
+  # artifacts match what agents get from a plain `cargo` invocation.
+  cargo fetch
+  cargo build --all-targets --all-features
+  cargo test --no-run
+  cargo clippy --all-targets --all-features
+}
+
+step "rustup" install_rustup
+# The installer cannot update this running script's environment.
+# shellcheck disable=SC1091
+. "$HOME/.cargo/env"
+step "stable toolchain" install_toolchain
+step "login shell PATH" persist_path
+step "prebuild dependencies" prebuild
