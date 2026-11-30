@@ -47,6 +47,22 @@ proptest = "1.5"
 name = "osdp"
 path = "src/lib.rs"
 
+[[example]]
+name = "loopback_poll"
+required-features = ["std"]
+
+[[example]]
+name = "handshake"
+required-features = ["std", "secure-channel"]
+
+[[example]]
+name = "secure_loopback"
+required-features = ["std", "secure-channel"]
+
+[[example]]
+name = "secure_keyset"
+required-features = ["std", "secure-channel"]
+
 [package.metadata.docs.rs]
 all-features = true
 rustdoc-args = ["--cfg", "docsrs"]
