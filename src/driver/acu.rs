@@ -1378,6 +1378,43 @@ mod tests {
 
     #[cfg(feature = "secure-channel")]
     #[test]
+    fn secure_debug_output_redacts_keys_in_state_and_errors() {
+        let state = establish_secure_state();
+        let session = state.secure_session().unwrap();
+        let mac_error = session.clone().verify(b"invalid", &[0; 4]).unwrap_err();
+        let raw = PacketBuilder {
+            addr: Address::reply(0x05).unwrap(),
+            ctrl: ControlByte::new(state.next_sqn, CtrlFlags::USE_CRC | CtrlFlags::HAS_SCB),
+            scb: Some(Scb::new(ScsType::Scs16, [])),
+            code: ReplyCode::Ack.as_byte(),
+            data: Vec::new(),
+        }
+        .encode_with_mac(|_| [0; 4])
+        .unwrap();
+        let (parsed, _) = ParsedPacket::parse(&raw).unwrap();
+        let unseal_error = frame::unseal(session.clone(), &parsed, &raw).unwrap_err();
+        assert!(alloc::format!("{mac_error:?}").contains("BadCryptogram"));
+        assert!(alloc::format!("{unseal_error:?}").contains("BadCryptogram"));
+        for output in [
+            alloc::format!("{state:?}"),
+            alloc::format!("{session:?}"),
+            alloc::format!("{mac_error:?}"),
+            alloc::format!("{unseal_error:?}"),
+        ] {
+            for secret in [
+                SCBK_D,
+                session.keys().s_enc,
+                session.keys().s_mac1,
+                session.keys().s_mac2,
+            ] {
+                assert!(!output.contains(&alloc::format!("{secret:?}")));
+                assert!(!output.contains(&alloc::format!("{secret:x?}")));
+            }
+        }
+    }
+
+    #[cfg(feature = "secure-channel")]
+    #[test]
     fn establish_secure_channel_runs_full_handshake() {
         let mut acu = Acu::new(LoopbackPdTransport::new(), MockClock::new());
         let mut state = PdState::default();

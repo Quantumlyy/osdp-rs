@@ -77,7 +77,8 @@ pub struct MacVerifyError {
 /// fork-and-mirror flows: cloning duplicates the key material, and only the
 /// dropped clone is zeroized — the surviving clone still holds keys until it
 /// is dropped in turn.
-#[derive(Debug, Clone, Zeroize, ZeroizeOnDrop)]
+/// Debug output omits all key material and session contents.
+#[derive(Clone, Zeroize, ZeroizeOnDrop)]
 pub struct Session<S> {
     scbk: [u8; 16],
     rnd_a: [u8; 8],
@@ -89,6 +90,12 @@ pub struct Session<S> {
     last_their_mac: [u8; 16],
     #[zeroize(skip)]
     _state: PhantomData<S>,
+}
+
+impl<S> core::fmt::Debug for Session<S> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("Session").finish_non_exhaustive()
+    }
 }
 
 impl<S> Session<S> {
