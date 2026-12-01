@@ -157,6 +157,9 @@ impl<T: Transport, C: Clock, H: PdHandler> Pd<T, C, H, NoPdSecureKeyProvider> {
 
 impl<T: Transport, C: Clock, H: PdHandler, K: PdSecureKeyProvider> Pd<T, C, H, K> {
     /// Enable PD-side secure-channel handshake handling.
+    ///
+    /// KEYSET is dispatched only after secure-channel authentication. Installation
+    /// with SCBK-D must also complete a handshake; plaintext KEYSET is rejected.
     #[cfg(feature = "secure-channel")]
     #[cfg_attr(docsrs, doc(cfg(feature = "secure-channel")))]
     pub fn with_secure_channel<N: PdSecureKeyProvider>(
@@ -369,6 +372,12 @@ impl<T: Transport, C: Clock, H: PdHandler, K: PdSecureKeyProvider> Pd<T, C, H, K
                             // channel is disabled) rather than dispatching raw
                             // or encrypted bytes to PdHandler.
                             return Err(Error::BadSecurityBlock(scb.ty.as_byte()));
+                        } else if self.secure_config.is_some() && code == CommandCode::KeySet {
+                            // A fresh CHLNG is not proof of key ownership. Do not
+                            // let an incomplete handshake authorize key replacement.
+                            return Err(Error::SecureSession(
+                                crate::error::SecureSessionError::NotSecure,
+                            ));
                         }
                         data
                     };
@@ -1638,6 +1647,55 @@ mod tests {
         );
         assert!(matches!(reply, Reply::Ack(_)));
         assert!(state.borrow().install_mode);
+    }
+
+    #[cfg(feature = "secure-channel")]
+    #[test]
+    fn keyset_requires_authentication_before_and_during_handshake() {
+        for restart in [false, true] {
+            let state = Rc::new(RefCell::new(InstallModeState {
+                install_mode: false,
+                scbk: Some(TEST_SCBK),
+            }));
+            let handler = InstallModeHandler {
+                state: state.clone(),
+            };
+            let mut pd = if restart {
+                let (mut pd, _) = secure_pd_with_acu(handler);
+                let challenge = secure_command_packet(
+                    2,
+                    ScsType::Scs11,
+                    &Command::Chlng(Chlng::new([0x99; 8])),
+                )
+                .unwrap();
+                pd.transport().feed(&challenge);
+                assert!(poll_once_with_test_rng(&mut pd).unwrap());
+                pd.transport().take_outgoing();
+                pd
+            } else {
+                Pd::new(VecTransport::new(), MockClock::new(), 0x05, handler)
+                    .with_secure_channel(secure_config(), FixedPdKeys::both())
+            };
+
+            let keyset = Command::KeySet(KeySet::scbk([0x66; 16]));
+            let request = PacketBuilder::plain(
+                Address::pd(0x05).unwrap(),
+                ControlByte::new(Sqn::new(3).unwrap(), CtrlFlags::USE_CRC),
+                keyset.code().as_byte(),
+                keyset.encode_data().unwrap(),
+            )
+            .encode()
+            .unwrap();
+            pd.transport().feed(&request);
+            assert!(matches!(
+                pd.poll_once(),
+                Err(Error::SecureSession(
+                    crate::error::SecureSessionError::NotSecure
+                ))
+            ));
+            assert_eq!(state.borrow().scbk, Some(TEST_SCBK));
+            assert!(pd.transport().take_outgoing().is_empty());
+        }
     }
 
     #[cfg(feature = "secure-channel")]
