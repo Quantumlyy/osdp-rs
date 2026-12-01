@@ -164,14 +164,19 @@ pub enum MultipartError {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum SecureSessionError {
-    /// Cryptogram comparison failed.
+    /// Cryptogram or MAC comparison failed.
     BadCryptogram,
-    /// Caller attempted to wrap a frame before SCS was fully established.
+    /// Application did not supply key material for the requested secure session.
+    KeyUnavailable,
+    /// Frame required an established secure channel, or an unauthenticated
+    /// frame arrived while a secure session was active.
     NotSecure,
     /// SCS event arrived in a state that does not accept it.
     BadTransition,
     /// Encrypted DATA must be padded to a 16-byte multiple.
     BadPadding,
+    /// Production secure frames must not carry plaintext DATA.
+    PlaintextDataNotAllowed,
 }
 
 impl fmt::Display for Error {
