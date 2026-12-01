@@ -128,6 +128,8 @@ pub struct Pd<T: Transport, C: Clock, H: PdHandler, K: PdSecureKeyProvider = NoP
     secure_config: Option<PdSecureConfig>,
     #[cfg(feature = "secure-channel")]
     secure_state: Option<PdSecureState>,
+    #[cfg(feature = "secure-channel")]
+    last_secure_activity_ms: u64,
     #[cfg_attr(not(feature = "secure-channel"), allow(dead_code))]
     secure_keys: K,
 }
@@ -150,6 +152,8 @@ impl<T: Transport, C: Clock, H: PdHandler> Pd<T, C, H, NoPdSecureKeyProvider> {
             secure_config: None,
             #[cfg(feature = "secure-channel")]
             secure_state: None,
+            #[cfg(feature = "secure-channel")]
+            last_secure_activity_ms: 0,
             secure_keys: NoPdSecureKeyProvider,
         }
     }
@@ -179,6 +183,7 @@ impl<T: Transport, C: Clock, H: PdHandler, K: PdSecureKeyProvider> Pd<T, C, H, K
             last_reply: self.last_reply,
             secure_config: Some(config),
             secure_state: None,
+            last_secure_activity_ms: 0,
             secure_keys,
         }
     }
@@ -200,6 +205,11 @@ impl<T: Transport, C: Clock, H: PdHandler, K: PdSecureKeyProvider> Pd<T, C, H, K
     ///
     /// Returns `Ok(true)` if a packet was processed, `Ok(false)` if more
     /// bytes are required.
+    ///
+    /// Polling expires incomplete and established secure sessions after
+    /// [`crate::OFFLINE_THRESHOLD_MS`] (8 seconds) without a fresh handshake
+    /// step or authenticated command. This driver policy uses the same timeout
+    /// as offline detection. Duplicate replays do not extend the deadline.
     pub fn poll_once(&mut self) -> Result<bool, Error> {
         #[cfg(feature = "secure-channel")]
         {
@@ -238,7 +248,21 @@ impl<T: Transport, C: Clock, H: PdHandler, K: PdSecureKeyProvider> Pd<T, C, H, K
         #[cfg(feature = "secure-channel")] mut rng: Option<&mut dyn SecureRandom>,
     ) -> Result<bool, Error> {
         let mut tmp = [0u8; 64];
-        let n = self.transport.read(&mut tmp)?;
+        let read_result = self.transport.read(&mut tmp);
+        // Check after a possibly blocking read, but before accepting even a
+        // cached retry. Also expire on idle polls and transport read errors.
+        #[cfg(feature = "secure-channel")]
+        if self.secure_state.is_some()
+            && self
+                .clock
+                .now_ms()
+                .saturating_sub(self.last_secure_activity_ms)
+                >= crate::OFFLINE_THRESHOLD_MS as u64
+        {
+            self.secure_state = None;
+            self.clear_reply_cache();
+        }
+        let n = read_result?;
         if n > 0 {
             self.rx_buf.extend_from_slice(&tmp[..n]);
         }
@@ -339,8 +363,8 @@ impl<T: Transport, C: Clock, H: PdHandler, K: PdSecureKeyProvider> Pd<T, C, H, K
                         self.last_sqn = Some(sqn);
                         self.last_request = Some(raw_packet);
                         self.last_reply = Some(bytes.clone());
+                        self.last_secure_activity_ms = self.clock.now_ms();
                         self.transport.write_all(&bytes)?;
-                        let _ = self.clock.now_ms();
                         return Ok(true);
                     }
 
@@ -651,6 +675,7 @@ impl<T: Transport, C: Clock, H: PdHandler, K: PdSecureKeyProvider> Pd<T, C, H, K
         match frame::unseal(state, &parsed, raw) {
             Ok((session, plaintext)) => {
                 self.secure_state = Some(PdSecureState::Secure(session));
+                self.last_secure_activity_ms = self.clock.now_ms();
                 Ok(plaintext)
             }
             Err(err) => {
@@ -1593,6 +1618,93 @@ mod tests {
             })
         ));
         let _ = acu;
+    }
+
+    #[cfg(feature = "secure-channel")]
+    #[test]
+    fn secure_session_expires_without_fresh_authenticated_commands() {
+        for poll_idle_first in [false, true] {
+            let called = Rc::new(Cell::new(false));
+            let (mut pd, mut acu) = secure_pd_with_acu(RecordingHandler {
+                called: called.clone(),
+            });
+            let clock = pd.clock.clone();
+            // A new authenticated command just before the 8s boundary extends
+            // the deadline. No polling is needed while waiting.
+            clock.set(7_999);
+            let request = seal(
+                &mut acu,
+                Address::pd(0x05).unwrap(),
+                Sqn::new(3).unwrap(),
+                Direction::AcuToPd,
+                false,
+                CommandCode::Poll.as_byte(),
+                &[],
+            )
+            .unwrap();
+            pd.transport().feed(&request);
+            assert!(pd.poll_once().unwrap());
+            assert!(called.replace(false));
+            let reply = pd.transport().take_outgoing();
+            let (parsed, _) = ParsedPacket::parse(&reply).unwrap();
+            let (mut acu, _) = unseal(acu, &parsed, &reply).unwrap();
+
+            // Neither unauthenticated traffic nor exact duplicate replays
+            // prove fresh key ownership or extend the deadline.
+            clock.set(9_000);
+            let plain = PacketBuilder::plain(
+                Address::pd(0x05).unwrap(),
+                ControlByte::new(Sqn::ZERO, CtrlFlags::USE_CRC),
+                CommandCode::Poll.as_byte(),
+                Vec::new(),
+            )
+            .encode()
+            .unwrap();
+            pd.transport().feed(&plain);
+            assert!(pd.poll_once().is_err());
+            clock.set(15_998);
+            pd.transport().feed(&request);
+            assert!(pd.poll_once().unwrap());
+            assert_eq!(pd.transport().take_outgoing(), reply);
+            assert!(pd.is_secure());
+            assert!(!called.get());
+
+            // At the boundary, reject both cached retries and a previously
+            // withheld command, whether or not an idle poll observed expiry.
+            let delayed = seal(
+                &mut acu,
+                Address::pd(0x05).unwrap(),
+                Sqn::ZERO,
+                Direction::AcuToPd,
+                false,
+                CommandCode::Poll.as_byte(),
+                &[],
+            )
+            .unwrap();
+            clock.set(15_999);
+            if poll_idle_first {
+                assert!(!pd.poll_once().unwrap());
+                assert!(!pd.is_secure());
+            }
+            for stale in [request, delayed] {
+                pd.transport().feed(&stale);
+                assert!(pd.poll_once().is_err());
+                assert!(!pd.is_secure());
+                assert!(pd.transport().take_outgoing().is_empty());
+                assert!(!called.get());
+            }
+
+            let challenge =
+                secure_command_packet(0, ScsType::Scs11, &Command::Chlng(Chlng::new([0x99; 8])))
+                    .unwrap();
+            pd.transport().feed(&challenge);
+            assert!(poll_once_with_test_rng(&mut pd).unwrap());
+            let reply = pd.transport().take_outgoing();
+            assert_eq!(
+                ParsedPacket::parse(&reply).unwrap().0.code,
+                ReplyCode::CCrypt.as_byte()
+            );
+        }
     }
 
     #[cfg(feature = "secure-channel")]
