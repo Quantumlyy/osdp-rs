@@ -279,6 +279,14 @@ impl<T: Transport, C: Clock> Acu<T, C> {
     }
 
     /// Encode and send `command` to `pd_addr` once. Returns the bytes written.
+    ///
+    /// While a secure command awaits a reply, another send returns
+    /// `SecureSession(BadTransition)` without transmitting or changing the session.
+    /// After [`Self::receive`] returns [`Error::Timeout`], keep receiving or
+    /// retransmit these exact returned bytes with [`Transport::write_all`] through
+    /// [`Self::transport`]; do not call `send_to` again to regenerate the request.
+    /// If a raw retransmission fails, reset the [`PdState`] and establish a new
+    /// secure channel before sending further commands, since delivery is uncertain.
     pub fn send_to(
         &mut self,
         pd_addr: u8,
@@ -333,6 +341,11 @@ impl<T: Transport, C: Clock> Acu<T, C> {
                 crate::error::SecureSessionError::NotSecure,
             ));
         };
+        if pre_send_session.is_some() {
+            return Err(Error::SecureSession(
+                crate::error::SecureSessionError::BadTransition,
+            ));
+        }
         let mut next_session = session.clone();
         let encrypt = !data.is_empty();
         let bytes = frame::seal(
@@ -1708,6 +1721,71 @@ mod tests {
 
         assert!(matches!(outcome, ExchangeOutcome::Reply(Reply::PdId(_))));
         assert_eq!(state.next_sqn.value(), 1);
+    }
+
+    #[cfg(feature = "secure-channel")]
+    #[test]
+    fn secure_split_api_preserves_outstanding_request_until_reply() {
+        for drop_reply in [false, true] {
+            let mut acu = Acu::new(LoopbackPdTransport::new(), MockClock::new());
+            let mut state = PdState::default();
+            let mut keys = FixedAcuKeys(Some(scbk_material()));
+            let mut rng = FixedRandom([0xA1; 8]);
+            acu.establish_secure_channel(0x05, &mut state, &mut keys, &mut rng)
+                .unwrap();
+            let sqn = state.next_sqn;
+            if drop_reply {
+                acu.transport().drop_next_reply();
+            }
+            let request = acu
+                .send_to(0x05, &mut state, &Command::Id(Id::standard()))
+                .unwrap();
+            if drop_reply {
+                assert_eq!(acu.receive(&mut state), Err(Error::Timeout));
+            }
+            assert!(state.is_secure());
+
+            // Neither the same command nor another command may be resealed
+            // while awaiting this reply, even through the exchange wrapper.
+            let writes = acu.transport().writes.len();
+            for command in [Command::Id(Id::standard()), Command::Poll(Poll)] {
+                assert_eq!(
+                    acu.send_to(0x05, &mut state, &command),
+                    Err(Error::SecureSession(
+                        crate::error::SecureSessionError::BadTransition
+                    ))
+                );
+                assert_eq!(
+                    acu.exchange(0x05, &mut state, &command),
+                    Err(Error::SecureSession(
+                        crate::error::SecureSessionError::BadTransition
+                    ))
+                );
+                assert_eq!(acu.transport().writes.len(), writes);
+                assert_eq!(state.next_sqn, sqn);
+                assert!(state.is_secure());
+            }
+
+            if drop_reply {
+                acu.transport().write_all(&request).unwrap();
+            }
+            assert_eq!(
+                acu.receive(&mut state).unwrap(),
+                Reply::PdId(PdId {
+                    vendor_oui: [0x00, 0x06, 0x8E],
+                    model: 0x12,
+                    version: 0x34,
+                    serial: 0xCAFE_BABE,
+                    firmware: [1, 2, 3],
+                })
+            );
+            acu.send_to(0x05, &mut state, &Command::Poll(Poll)).unwrap();
+            assert_eq!(
+                acu.receive(&mut state).unwrap(),
+                Reply::Ack(crate::reply::Ack)
+            );
+            assert!(state.is_secure());
+        }
     }
 
     #[cfg(feature = "secure-channel")]
