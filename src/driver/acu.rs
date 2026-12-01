@@ -344,7 +344,12 @@ impl<T: Transport, C: Clock> Acu<T, C> {
             command.code().as_byte(),
             &data,
         )?;
-        self.transport.write_all(&bytes)?;
+        if let Err(err) = self.transport.write_all(&bytes) {
+            // A failed write may still have delivered the command. Neither
+            // the old nor the advanced MAC state is safe to reuse.
+            pd.secure_state = None;
+            return Err(err);
+        }
         let prior = core::mem::replace(session, next_session);
         *pre_send_session = Some(prior);
         Ok(bytes)
@@ -667,6 +672,10 @@ impl<T: Transport, C: Clock> Acu<T, C> {
     ///   prior reply, per §5.7 / Table 2.
     /// - When the PD has been silent for ≥ [`crate::OFFLINE_THRESHOLD_MS`],
     ///   returns [`ExchangeOutcome::Offline`].
+    /// - An unsuccessful secure exchange invalidates the session once transmission
+    ///   has been attempted. Recover the transport and perform a new handshake
+    ///   before sending further secure commands; delivery of the failed command
+    ///   is unknown. Timeout retries within this call retain the exact wire frame.
     ///
     #[cfg_attr(feature = "_docs", aquamarine::aquamarine)]
     /// ```mermaid
@@ -708,7 +717,12 @@ impl<T: Transport, C: Clock> Acu<T, C> {
 
         loop {
             if let Some(bytes) = request.as_ref() {
-                self.transport.write_all(bytes)?;
+                let write_result = self.transport.write_all(bytes);
+                #[cfg(feature = "secure-channel")]
+                if write_result.is_err() && secure_request_sent {
+                    pd.secure_state = None;
+                }
+                write_result?;
             } else {
                 #[cfg(feature = "secure-channel")]
                 let secure_send = pd.is_secure();
@@ -768,7 +782,15 @@ impl<T: Transport, C: Clock> Acu<T, C> {
                     // Re-loop with the SAME SQN to ask for a reply repeat.
                     continue;
                 }
-                Err(other) => return Err(other),
+                Err(other) => {
+                    // The cached request is lost on return. Do not let a new
+                    // exchange reseal its SQN using an already-advanced MAC.
+                    #[cfg(feature = "secure-channel")]
+                    if secure_request_sent {
+                        pd.secure_state = None;
+                    }
+                    return Err(other);
+                }
             }
         }
     }
@@ -1686,6 +1708,78 @@ mod tests {
 
         assert!(matches!(outcome, ExchangeOutcome::Reply(Reply::PdId(_))));
         assert_eq!(state.next_sqn.value(), 1);
+    }
+
+    #[cfg(feature = "secure-channel")]
+    #[test]
+    fn secure_exchange_io_errors_require_a_new_handshake() {
+        struct FaultTransport {
+            inner: LoopbackPdTransport,
+            fail_read: bool,
+            writes_before_error: Option<usize>,
+        }
+        impl Transport for FaultTransport {
+            fn read(&mut self, buf: &mut [u8]) -> Result<usize, Error> {
+                if core::mem::take(&mut self.fail_read) {
+                    return Err(Error::Io("injected read failure"));
+                }
+                self.inner.read(buf)
+            }
+            fn write_all(&mut self, bytes: &[u8]) -> Result<(), Error> {
+                self.inner.write_all(bytes)?;
+                match self.writes_before_error {
+                    Some(0) => {
+                        self.writes_before_error = None;
+                        Err(Error::Io("injected ambiguous write failure"))
+                    }
+                    Some(n) => {
+                        self.writes_before_error = Some(n - 1);
+                        Ok(())
+                    }
+                    None => Ok(()),
+                }
+            }
+        }
+
+        // Read failure after send, first-write failure, and retry-write failure.
+        for (fail_read, writes_before_error) in [(true, None), (false, Some(0)), (false, Some(1))] {
+            let transport = FaultTransport {
+                inner: LoopbackPdTransport::new(),
+                fail_read: false,
+                writes_before_error: None,
+            };
+            let mut acu = Acu::new(transport, MockClock::new());
+            let mut state = PdState::default();
+            let mut keys = FixedAcuKeys(Some(scbk_material()));
+            let mut rng = FixedRandom([0xA1; 8]);
+            acu.establish_secure_channel(0x05, &mut state, &mut keys, &mut rng)
+                .unwrap();
+            let sqn = state.next_sqn;
+            acu.transport().fail_read = fail_read;
+            acu.transport().writes_before_error = writes_before_error;
+            if writes_before_error == Some(1) {
+                acu.transport().inner.drop_next_reply();
+            }
+
+            assert!(matches!(
+                acu.exchange(0x05, &mut state, &Command::Poll(Poll)),
+                Err(Error::Io(_))
+            ));
+            assert!(!state.is_secure());
+            assert_eq!(state.next_sqn, sqn);
+
+            // Recover the transport (discard its old queued response), then
+            // explicitly establish a fresh session rather than resealing a retry.
+            acu.transport().inner.incoming.clear();
+            rng.0 = [0xA2; 8];
+            acu.establish_secure_channel(0x05, &mut state, &mut keys, &mut rng)
+                .unwrap();
+            assert!(matches!(
+                acu.exchange(0x05, &mut state, &Command::Id(Id::standard()))
+                    .unwrap(),
+                ExchangeOutcome::Reply(Reply::PdId(_))
+            ));
+        }
     }
 
     #[cfg(feature = "secure-channel")]
