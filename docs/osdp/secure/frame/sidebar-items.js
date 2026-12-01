@@ -1,1 +1,1 @@
-window.SIDEBAR_ITEMS = {"enum":["Direction"],"fn":["seal","unseal"]};
+window.SIDEBAR_ITEMS = {"enum":["Direction"],"fn":["seal","unseal"],"struct":["UnsealError"],"type":["UnsealedFrame"]};

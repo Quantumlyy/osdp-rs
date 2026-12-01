@@ -1,1 +1,1 @@
-window.SIDEBAR_ITEMS = {"struct":["Pd"],"trait":["PdHandler"]};
+window.SIDEBAR_ITEMS = {"enum":["PdSecureKey"],"struct":["NoPdSecureKeyProvider","Pd","PdSecureConfig"],"trait":["PdHandler","PdSecureKeyProvider"]};

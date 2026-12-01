@@ -1,1 +1,1 @@
-window.SIDEBAR_ITEMS = {"enum":["ExchangeOutcome"],"struct":["Acu","PdState","RetryConfig"]};
+window.SIDEBAR_ITEMS = {"enum":["AcuSecureKey","ExchangeOutcome"],"struct":["Acu","AcuSecureKeyMaterial","PdState","RetryConfig"],"trait":["AcuSecureKeyProvider"]};

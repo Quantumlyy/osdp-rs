@@ -1,1 +1,1 @@
-window.SIDEBAR_ITEMS = {"struct":["Challenged","Cryptogrammed","Disconnected","Secure","Session"]};
+window.SIDEBAR_ITEMS = {"struct":["Challenged","Cryptogrammed","Disconnected","MacVerifyError","PdChallenged","Secure","Session"]};
