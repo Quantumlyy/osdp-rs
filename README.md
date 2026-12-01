@@ -192,6 +192,11 @@ driver asks a `PdSecureKeyProvider` whether the ACU-selected key is available.
 Applications should persist new SCBKs after a successful secure `KEYSET`, exit
 install mode on the PD, and reconnect with the current SCBK.
 
+Set `pd.secure_timeout_ms` to configure PD secure-session inactivity expiry
+(default: 8,000 ms; `0` disables automatic expiry). The setting applies to both
+handshakes and established sessions on the next poll, measured from the last
+fresh handshake step or authenticated command. It does not change ACU offline detection.
+
 ## Testing
 
 ```sh

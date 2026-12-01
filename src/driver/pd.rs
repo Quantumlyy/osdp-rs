@@ -115,6 +115,15 @@ pub struct Pd<T: Transport, C: Clock, H: PdHandler, K: PdSecureKeyProvider = NoP
     pub address: u8,
     /// Whether to advertise CRC trailers in replies.
     pub use_crc: bool,
+    /// Inactivity timeout for incomplete and established secure sessions (ms).
+    ///
+    /// Defaults to [`crate::OFFLINE_THRESHOLD_MS`] (8 seconds). Set to `0` to
+    /// disable automatic expiration. Changes take effect on the next poll,
+    /// measured from the last fresh handshake step or authenticated command;
+    /// changing this value does not restart the timer.
+    #[cfg(feature = "secure-channel")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "secure-channel")))]
+    pub secure_timeout_ms: u32,
     handler: H,
     rx_buf: Vec<u8>,
     /// Last SQN we acted upon.
@@ -142,6 +151,8 @@ impl<T: Transport, C: Clock, H: PdHandler> Pd<T, C, H, NoPdSecureKeyProvider> {
             clock,
             address,
             use_crc: true,
+            #[cfg(feature = "secure-channel")]
+            secure_timeout_ms: crate::OFFLINE_THRESHOLD_MS,
             handler,
             rx_buf: Vec::with_capacity(crate::MAX_BUS_PACKET),
             last_sqn: None,
@@ -176,6 +187,7 @@ impl<T: Transport, C: Clock, H: PdHandler, K: PdSecureKeyProvider> Pd<T, C, H, K
             clock: self.clock,
             address: self.address,
             use_crc: self.use_crc,
+            secure_timeout_ms: self.secure_timeout_ms,
             handler: self.handler,
             rx_buf: self.rx_buf,
             last_sqn: self.last_sqn,
@@ -206,10 +218,10 @@ impl<T: Transport, C: Clock, H: PdHandler, K: PdSecureKeyProvider> Pd<T, C, H, K
     /// Returns `Ok(true)` if a packet was processed, `Ok(false)` if more
     /// bytes are required.
     ///
-    /// Polling expires incomplete and established secure sessions after
-    /// [`crate::OFFLINE_THRESHOLD_MS`] (8 seconds) without a fresh handshake
-    /// step or authenticated command. This driver policy uses the same timeout
-    /// as offline detection. Duplicate replays do not extend the deadline.
+    /// With secure-channel support, polling expires incomplete and established
+    /// sessions according to `secure_timeout_ms` (8 seconds by default, `0` to
+    /// disable). Fresh handshake steps and authenticated commands restart the
+    /// timer; duplicate replays do not extend the deadline.
     pub fn poll_once(&mut self) -> Result<bool, Error> {
         #[cfg(feature = "secure-channel")]
         {
@@ -253,11 +265,12 @@ impl<T: Transport, C: Clock, H: PdHandler, K: PdSecureKeyProvider> Pd<T, C, H, K
         // cached retry. Also expire on idle polls and transport read errors.
         #[cfg(feature = "secure-channel")]
         if self.secure_state.is_some()
+            && self.secure_timeout_ms != 0
             && self
                 .clock
                 .now_ms()
                 .saturating_sub(self.last_secure_activity_ms)
-                >= crate::OFFLINE_THRESHOLD_MS as u64
+                >= self.secure_timeout_ms as u64
         {
             self.secure_state = None;
             self.clear_reply_cache();
@@ -1623,15 +1636,23 @@ mod tests {
     #[cfg(feature = "secure-channel")]
     #[test]
     fn secure_session_expires_without_fresh_authenticated_commands() {
-        for poll_idle_first in [false, true] {
+        for (configured_ms, timeout_ms, poll_idle_first) in [
+            (None, 8_000u64, false),
+            (None, 8_000, true),
+            (Some(250), 250, true),
+            (Some(12_000), 12_000, false),
+        ] {
             let called = Rc::new(Cell::new(false));
             let (mut pd, mut acu) = secure_pd_with_acu(RecordingHandler {
                 called: called.clone(),
             });
+            if let Some(timeout) = configured_ms {
+                pd.secure_timeout_ms = timeout;
+            }
             let clock = pd.clock.clone();
-            // A new authenticated command just before the 8s boundary extends
+            // A new authenticated command just before the timeout extends
             // the deadline. No polling is needed while waiting.
-            clock.set(7_999);
+            clock.set(timeout_ms - 1);
             let request = seal(
                 &mut acu,
                 Address::pd(0x05).unwrap(),
@@ -1651,7 +1672,7 @@ mod tests {
 
             // Neither unauthenticated traffic nor exact duplicate replays
             // prove fresh key ownership or extend the deadline.
-            clock.set(9_000);
+            clock.set(timeout_ms + timeout_ms / 2);
             let plain = PacketBuilder::plain(
                 Address::pd(0x05).unwrap(),
                 ControlByte::new(Sqn::ZERO, CtrlFlags::USE_CRC),
@@ -1662,7 +1683,7 @@ mod tests {
             .unwrap();
             pd.transport().feed(&plain);
             assert!(pd.poll_once().is_err());
-            clock.set(15_998);
+            clock.set(2 * timeout_ms - 2);
             pd.transport().feed(&request);
             assert!(pd.poll_once().unwrap());
             assert_eq!(pd.transport().take_outgoing(), reply);
@@ -1681,7 +1702,7 @@ mod tests {
                 &[],
             )
             .unwrap();
-            clock.set(15_999);
+            clock.set(2 * timeout_ms - 1);
             if poll_idle_first {
                 assert!(!pd.poll_once().unwrap());
                 assert!(!pd.is_secure());
@@ -1705,6 +1726,31 @@ mod tests {
                 ReplyCode::CCrypt.as_byte()
             );
         }
+    }
+
+    #[cfg(feature = "secure-channel")]
+    #[test]
+    fn secure_session_timeout_can_be_disabled_and_reenabled() {
+        let (mut pd, acu) = secure_pd_with_acu(AlwaysAck);
+        pd.secure_timeout_ms = 0;
+        let clock = pd.clock.clone();
+        clock.set(60_000);
+        let (_, reply) =
+            exchange_secure_command(&mut pd, acu, 3, &Command::Poll(crate::command::Poll));
+        assert!(matches!(reply, Reply::Ack(_)));
+
+        clock.set(60_200);
+        pd.secure_timeout_ms = 250;
+        clock.set(60_249);
+        assert!(!pd.poll_once().unwrap());
+        assert!(pd.is_secure());
+        clock.set(60_250);
+        assert!(!pd.poll_once().unwrap());
+        assert!(!pd.is_secure());
+
+        // Enabling/reconfiguring secure-channel keys preserves the chosen policy.
+        let pd = pd.with_secure_channel(secure_config(), FixedPdKeys::both());
+        assert_eq!(pd.secure_timeout_ms, 250);
     }
 
     #[cfg(feature = "secure-channel")]
