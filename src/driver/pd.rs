@@ -461,29 +461,23 @@ impl<T: Transport, C: Clock, H: PdHandler, K: PdSecureKeyProvider> Pd<T, C, H, K
                                     return Err(err);
                                 }
                             };
-                        if let Err(err) = self.transport.write_all(&bytes) {
-                            if let Some(session) = pre_command_session {
-                                self.secure_state = Some(PdSecureState::Secure(session));
-                            }
-                            return Err(err);
-                        }
                         if let Some(session) = next_session {
                             self.secure_state = Some(PdSecureState::Secure(session));
                         }
                         bytes
                     };
                     #[cfg(not(feature = "secure-channel"))]
-                    let bytes = {
-                        let bytes = self.encode_reply(sqn, &reply)?;
-                        self.transport.write_all(&bytes)?;
-                        bytes
-                    };
+                    let bytes = self.encode_reply(sqn, &reply)?;
+                    // The handler has acted and the reply is sealed. Keep both
+                    // the advanced session and duplicate cache even if the write
+                    // fails: the reply may have arrived, or need an exact replay.
                     self.last_sqn = Some(sqn);
                     #[cfg(feature = "secure-channel")]
                     {
                         self.last_request = Some(raw_packet);
                     }
-                    self.last_reply = Some(bytes);
+                    self.last_reply = Some(bytes.clone());
+                    self.transport.write_all(&bytes)?;
                     let _ = self.clock.now_ms();
                     return Ok(true);
                 }
@@ -1237,6 +1231,125 @@ mod tests {
         let rmac = RMacI::decode(parsed_rmac.data).unwrap();
         assert_eq!(rmac.r_mac_i, acu.initial_rmac());
         assert!(pd.is_secure());
+    }
+
+    #[cfg(feature = "secure-channel")]
+    #[test]
+    fn secure_reply_write_errors_preserve_completed_commands() {
+        struct FaultTransport {
+            inner: VecTransport,
+            fail_write: bool,
+            deliver_on_error: bool,
+        }
+        impl Transport for FaultTransport {
+            fn read(&mut self, buf: &mut [u8]) -> Result<usize, Error> {
+                self.inner.read(buf)
+            }
+            fn write_all(&mut self, bytes: &[u8]) -> Result<(), Error> {
+                let fail = core::mem::take(&mut self.fail_write);
+                if !fail || self.deliver_on_error {
+                    self.inner.write_all(bytes)?;
+                }
+                if fail {
+                    return Err(Error::Io("injected write failure"));
+                }
+                Ok(())
+            }
+        }
+        struct CountingHandler(Rc<Cell<u32>>);
+        impl PdHandler for CountingHandler {
+            fn on_command(&mut self, _command: &Command) -> Reply {
+                let count = self.0.get() + 1;
+                self.0.set(count);
+                Reply::PdId(PdId {
+                    vendor_oui: [0x00, 0x06, 0x8E],
+                    model: 0x12,
+                    version: 0x34,
+                    serial: count,
+                    firmware: [1, 2, 3],
+                })
+            }
+        }
+
+        // Lost reply, delivered-but-unacknowledged reply, and a reply the ACU
+        // received despite the PD's local error must all leave one committed action.
+        for (deliver_on_error, retry) in [(false, true), (true, true), (true, false)] {
+            let calls = Rc::new(Cell::new(0));
+            let mut pd = Pd::new(
+                FaultTransport {
+                    inner: VecTransport::new(),
+                    fail_write: false,
+                    deliver_on_error,
+                },
+                MockClock::new(),
+                0x05,
+                CountingHandler(calls.clone()),
+            )
+            .with_secure_channel(secure_config(), FixedPdKeys::scbk_only());
+            let acu = Session::<Disconnected>::new(TEST_SCBK).challenge([0xA1; 8]);
+            let challenge =
+                secure_command_packet(1, ScsType::Scs11, &Command::Chlng(Chlng::new([0xA1; 8])))
+                    .unwrap();
+            pd.transport().inner.feed(&challenge);
+            assert!(poll_once_with_test_rng(&mut pd).unwrap());
+            let bytes = pd.transport().inner.take_outgoing();
+            let (parsed, _) = ParsedPacket::parse(&bytes).unwrap();
+            let acu = acu
+                .receive_ccrypt(&CCrypt::decode(parsed.data).unwrap())
+                .unwrap();
+            let scrypt = secure_command_packet(
+                2,
+                ScsType::Scs13,
+                &Command::SCrypt(SCrypt::new(acu.server_cryptogram())),
+            )
+            .unwrap();
+            pd.transport().inner.feed(&scrypt);
+            assert!(pd.poll_once().unwrap());
+            let bytes = pd.transport().inner.take_outgoing();
+            let (parsed, _) = ParsedPacket::parse(&bytes).unwrap();
+            let mut acu = acu
+                .confirm_rmac_i(&RMacI::decode(parsed.data).unwrap().r_mac_i)
+                .unwrap();
+
+            // Use encrypted requests and replies, then verify both the recovered
+            // response and a subsequent command across the SQN wraparound.
+            for (sqn, expected_count) in [(3, 1), (1, 2)] {
+                let request = seal(
+                    &mut acu,
+                    Address::pd(0x05).unwrap(),
+                    Sqn::new(sqn).unwrap(),
+                    Direction::AcuToPd,
+                    true,
+                    CommandCode::Id.as_byte(),
+                    &Id::standard().encode().unwrap(),
+                )
+                .unwrap();
+                pd.transport().inner.feed(&request);
+                pd.transport().fail_write = expected_count == 1;
+                let result = pd.poll_once();
+                if expected_count == 1 {
+                    assert!(matches!(result, Err(Error::Io(_))));
+                } else {
+                    assert!(result.unwrap());
+                }
+                let mut bytes = pd.transport().inner.take_outgoing();
+                if expected_count == 1 && retry {
+                    pd.transport().inner.feed(&request);
+                    assert!(pd.poll_once().unwrap());
+                    let repeated = pd.transport().inner.take_outgoing();
+                    if deliver_on_error {
+                        assert_eq!(repeated, bytes);
+                    }
+                    bytes = repeated;
+                }
+                assert_eq!(calls.get(), expected_count);
+                let (parsed, _) = ParsedPacket::parse(&bytes).unwrap();
+                let (next_acu, plaintext) = unseal(acu, &parsed, &bytes).unwrap();
+                assert_eq!(PdId::decode(&plaintext).unwrap().serial, expected_count);
+                acu = next_acu;
+                assert!(pd.is_secure());
+            }
+        }
     }
 
     #[cfg(feature = "secure-channel")]
