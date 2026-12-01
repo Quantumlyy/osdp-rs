@@ -372,6 +372,9 @@ impl<T: Transport, C: Clock> Acu<T, C> {
     ///
     /// OSDP v2.2 Annex D.1.3.1 uses `SEC_BLK_DATA[0]` to select the SCBK
     /// (`1`) or SCBK-D (`0`) for this secure-channel connection sequence.
+    /// Attempting transmission invalidates any previous session, even if the
+    /// write fails. Address, key-provider, or RNG errors before transmission
+    /// leave the previous session intact.
     #[cfg(feature = "secure-channel")]
     #[cfg_attr(docsrs, doc(cfg(feature = "secure-channel")))]
     pub fn send_secure_challenge<K: AcuSecureKeyProvider + ?Sized, R: SecureRandom + ?Sized>(
@@ -402,6 +405,9 @@ impl<T: Transport, C: Clock> Acu<T, C> {
         let mut rnd_a = [0u8; 8];
         rng.fill_secure_random(&mut rnd_a)?;
         let session = Session::<Disconnected>::new(key.scbk).challenge(rnd_a);
+        // The peer may accept this challenge even if the local write reports
+        // an error. Its previous session must no longer be considered usable.
+        pd.secure_state = None;
         let bytes = self.send_secure_handshake_with_sqn(
             pd_addr,
             pd.next_sqn,
@@ -1522,6 +1528,105 @@ mod tests {
         ));
         assert!(!state.is_secure());
         assert!(acu.transport().writes.is_empty());
+    }
+
+    #[cfg(feature = "secure-channel")]
+    #[test]
+    fn secure_rechallenge_preserves_session_only_before_transmission() {
+        struct FaultTransport {
+            inner: LoopbackPdTransport,
+            fail_write: bool,
+            deliver_on_error: bool,
+        }
+        impl Transport for FaultTransport {
+            fn read(&mut self, buf: &mut [u8]) -> Result<usize, Error> {
+                self.inner.read(buf)
+            }
+            fn write_all(&mut self, bytes: &[u8]) -> Result<(), Error> {
+                let fail = core::mem::take(&mut self.fail_write);
+                if !fail || self.deliver_on_error {
+                    self.inner.write_all(bytes)?;
+                }
+                if fail {
+                    return Err(Error::Io("injected write failure"));
+                }
+                Ok(())
+            }
+        }
+        struct FailedRandom;
+        impl SecureRandom for FailedRandom {
+            fn fill_secure_random(&mut self, _: &mut [u8]) -> Result<(), Error> {
+                Err(Error::Io("injected RNG failure"))
+            }
+        }
+
+        for deliver_on_error in [false, true] {
+            let mut acu = Acu::new(
+                FaultTransport {
+                    inner: LoopbackPdTransport::new(),
+                    fail_write: false,
+                    deliver_on_error,
+                },
+                MockClock::new(),
+            );
+            let mut state = PdState::default();
+            let mut keys = FixedAcuKeys(Some(scbk_material()));
+            let mut rng = FixedRandom([0xA1; 8]);
+            acu.establish_secure_channel(0x05, &mut state, &mut keys, &mut rng)
+                .unwrap();
+
+            // Local validation failures must not disturb the working channel.
+            let writes = acu.transport().inner.writes.len();
+            assert_eq!(
+                acu.send_secure_challenge(0x05, &mut state, &mut FixedAcuKeys(None), &mut rng),
+                Err(Error::SecureSession(
+                    crate::error::SecureSessionError::KeyUnavailable
+                ))
+            );
+            assert!(state.is_secure());
+            assert_eq!(
+                acu.send_secure_challenge(crate::BROADCAST_ADDR, &mut state, &mut keys, &mut rng),
+                Err(Error::BadAddress(crate::BROADCAST_ADDR))
+            );
+            assert!(state.is_secure());
+            assert_eq!(
+                acu.send_secure_challenge(0x05, &mut state, &mut keys, &mut FailedRandom),
+                Err(Error::Io("injected RNG failure"))
+            );
+            assert!(state.is_secure());
+            assert_eq!(acu.transport().inner.writes.len(), writes);
+            assert_eq!(
+                acu.exchange(0x05, &mut state, &Command::Poll(Poll))
+                    .unwrap(),
+                ExchangeOutcome::Reply(Reply::Ack(crate::reply::Ack))
+            );
+
+            let sqn = state.next_sqn;
+            acu.transport().fail_write = true;
+            rng.0 = [0xA2; 8];
+            assert_eq!(
+                acu.send_secure_challenge(0x05, &mut state, &mut keys, &mut rng),
+                Err(Error::Io("injected write failure"))
+            );
+            assert!(!state.is_secure());
+            assert_eq!(state.next_sqn, sqn);
+            assert_eq!(acu.transport().inner.pd.is_secure(), !deliver_on_error);
+
+            // Discard any old response, restart with a fresh challenge, and
+            // verify that an encrypted exchange works again.
+            acu.transport().inner.incoming.clear();
+            rng.0 = [0xA3; 8];
+            acu.establish_secure_channel(0x05, &mut state, &mut keys, &mut rng)
+                .unwrap();
+            assert!(matches!(
+                acu.exchange(0x05, &mut state, &Command::Id(Id::standard()))
+                    .unwrap(),
+                ExchangeOutcome::Reply(Reply::PdId(PdId {
+                    serial: 0xCAFE_BABE,
+                    ..
+                }))
+            ));
+        }
     }
 
     #[cfg(feature = "secure-channel")]
