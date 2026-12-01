@@ -333,10 +333,13 @@ impl<T: Transport, C: Clock, H: PdHandler, K: PdSecureKeyProvider> Pd<T, C, H, K
                         &cmd_data,
                         rng.take(),
                     )? {
-                        self.transport.write_all(&bytes)?;
+                        // The handshake state has already advanced. Cache its
+                        // reply even if the write fails, so an identical retry
+                        // can finish the same handshake without another transition.
                         self.last_sqn = Some(sqn);
                         self.last_request = Some(raw_packet);
-                        self.last_reply = Some(bytes);
+                        self.last_reply = Some(bytes.clone());
+                        self.transport.write_all(&bytes)?;
                         let _ = self.clock.now_ms();
                         return Ok(true);
                     }
@@ -1133,18 +1136,39 @@ mod tests {
     #[cfg(feature = "secure-channel")]
     #[test]
     fn secure_scrypt_replies_with_rmac_i() {
+        struct FaultTransport {
+            inner: VecTransport,
+            fail_write: bool,
+        }
+        impl Transport for FaultTransport {
+            fn read(&mut self, buf: &mut [u8]) -> Result<usize, Error> {
+                self.inner.read(buf)
+            }
+            fn write_all(&mut self, bytes: &[u8]) -> Result<(), Error> {
+                // Model an ambiguous write: bytes may have reached the peer.
+                self.inner.write_all(bytes)?;
+                if core::mem::take(&mut self.fail_write) {
+                    return Err(Error::Io("injected write failure"));
+                }
+                Ok(())
+            }
+        }
+
         let config = secure_config();
         let rnd_a = [0xA1; 8];
         let acu = Session::<Disconnected>::new(TEST_SCBK).challenge(rnd_a);
 
         let chlng =
             secure_command_packet(1, ScsType::Scs11, &Command::Chlng(Chlng::new(rnd_a))).unwrap();
-        let mut transport = VecTransport::new();
-        transport.feed(&chlng);
+        let mut transport = FaultTransport {
+            inner: VecTransport::new(),
+            fail_write: false,
+        };
+        transport.inner.feed(&chlng);
         let mut pd = Pd::new(transport, MockClock::new(), 0x05, AlwaysAck)
             .with_secure_channel(config, FixedPdKeys::scbk_only());
         assert!(poll_once_with_test_rng(&mut pd).unwrap());
-        let ccrypt_reply: Vec<u8> = pd.transport().outgoing.drain(..).collect();
+        let ccrypt_reply = pd.transport().inner.take_outgoing();
         let (parsed_ccrypt, _) = ParsedPacket::parse(&ccrypt_reply).unwrap();
         let ccrypt = CCrypt::decode(parsed_ccrypt.data).unwrap();
         let acu = acu.receive_ccrypt(&ccrypt).unwrap();
@@ -1152,10 +1176,21 @@ mod tests {
         let scrypt = SCrypt::new(acu.server_cryptogram());
         let scrypt_packet =
             secure_command_packet(2, ScsType::Scs13, &Command::SCrypt(scrypt)).unwrap();
-        pd.transport().feed(&scrypt_packet);
+        pd.transport().fail_write = true;
+        pd.transport().inner.feed(&scrypt_packet);
+        assert!(matches!(
+            poll_once_with_test_rng(&mut pd),
+            Err(Error::Io(_))
+        ));
+        let failed_reply = pd.transport().inner.take_outgoing();
+
+        // Retrying SCRYPT must recover the original RMAC_I, not consume the
+        // challenged state again or report a bad transition.
+        pd.transport().inner.feed(&scrypt_packet);
         assert!(poll_once_with_test_rng(&mut pd).unwrap());
 
-        let rmac_reply: Vec<u8> = pd.transport().outgoing.drain(..).collect();
+        let rmac_reply = pd.transport().inner.take_outgoing();
+        assert_eq!(rmac_reply, failed_reply);
         let (parsed_rmac, _) = ParsedPacket::parse(&rmac_reply).unwrap();
         assert_eq!(parsed_rmac.scb.unwrap().ty, ScsType::Scs14);
         assert_eq!(parsed_rmac.scb.unwrap().data, &[1]);
@@ -1163,6 +1198,7 @@ mod tests {
 
         let rmac = RMacI::decode(parsed_rmac.data).unwrap();
         assert_eq!(rmac.r_mac_i, acu.initial_rmac());
+        assert!(pd.is_secure());
     }
 
     #[cfg(feature = "secure-channel")]
